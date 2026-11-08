@@ -20,8 +20,12 @@ htmlcov/
 .env
 .env.*
 !.env.example
+gateway.yaml
 *.pem
 *.key
+
+# 本地文档与课程资料
+docs/
 
 # 运行产物
 logs/

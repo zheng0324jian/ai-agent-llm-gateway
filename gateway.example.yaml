@@ -1,0 +1,49 @@
+service_name: ai-agent-llm-gateway
+database_url: data/gateway.db
+gateway_api_key: ${GATEWAY_API_KEY}
+
+# 结构化输出本地校验失败后，最多再请求模型修复几次
+structured_max_repairs: 1
+prompt_max_content_length: 8000
+prompt_max_variable_length: 4000
+request_timeout_seconds: 180
+
+retry:
+  # 总尝试次数（含首次请求），3 表示首次 + 最多 2 次重试
+  max_attempts: 3
+  base_delay_seconds: 0.5
+  max_delay_seconds: 8
+  retry_statuses: [408, 429, 500, 502, 503, 504]
+
+rate_limit:
+  enabled: true
+  requests_per_minute: 30
+  burst: 5
+
+providers:
+  responses_provider:
+    protocol: openai_responses
+    base_url: ${RESPONSES_BASE_URL}
+    api_key: ${RESPONSES_API_KEY}
+    timeout_seconds: 120
+
+  anthropic_provider:
+    protocol: anthropic_messages
+    base_url: ${ANTHROPIC_BASE_URL}
+    api_key: ${ANTHROPIC_API_KEY}
+    anthropic_version: "2023-06-01"
+    # prompt: 无原生结构化输出能力时用 Schema 提示 + 本地校验
+    # native: 上游支持 response_format / output_format 时直接透传
+    structured_mode: prompt
+    timeout_seconds: 120
+
+models:
+  pro:
+    provider: responses_provider
+    upstream_model: deepseek-v4-pro
+    max_tokens_default: 1024
+
+  flash:
+    provider: anthropic_provider
+    upstream_model: deepseek-v4-flash
+    max_tokens_default: 1024

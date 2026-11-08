@@ -1,0 +1,36 @@
+
+== 启动与鉴权 ==
+[PASS] 健康检查 — healthz/readyz 均 200，模型 pro/flash 就绪
+[PASS] 鉴权失败 — 缺少或错误 Key 均返回 401 + invalid_api_key
+[PASS] 模型列表 — pro=openai_responses，flash=anthropic_messages
+
+== A1 双协议统一调用 ==
+[PASS] pro / flash 双协议 — 同一端点只改 model，上游分别命中 Responses 与 Messages 协议
+
+== A2 SSE 流式 ==
+[PASS] 双模型流式与 TTFT — pro: 2 个增量 chunk，TTFT 0.4ms；flash: 2 个增量 chunk，TTFT 0.4ms
+[PASS] 客户端中断 — 首个 chunk 后断开，记录 status=cancelled、status_code=499
+
+== A3 结构化输出 ==
+[PASS] 原生 Schema 透传 — pro 原生 text.format 透传，返回值通过本地 Schema 校验
+[PASS] Schema 提示 + 修复 — flash 走 Schema 提示；首次非法后反馈错误并修复成功（repairs=1）
+[PASS] 修复失败兜底 — 连续非法输出返回 422 + invalid_model_output
+
+== A4 Prompt 模板 ==
+[PASS] 版本与渲染 — v1/v2 渲染不同，默认取激活版本；注入变量不被二次求值；缺变量 422、未知模板 404
+[PASS] 请求中引用模板 — 模板渲染后作为 system 注入，调用记录带 prompt_id/version
+
+== A5 / A6 观测与重试 ==
+[PASS] 指数退避重试 — 503×2 后成功，retries=2；退避间隔随尝试次数递增
+[PASS] 错误不重试 — 上游 400 只调用一次，映射为 422 upstream_invalid_request
+[PASS] 调用记录 — 11 条记录，覆盖 success/error/cancelled、TTFT、重试与模板字段
+
+== A8 错误码回归 ==
+[PASS] 未知模型与参数校验 — 未知模型 404（流式同样在建立 SSE 前返回），缺 messages 422
+
+== A7 按模型限流 ==
+[PASS] 按模型限流 — pro 超出配额 429 + Retry-After；flash 使用独立桶不受影响
+
+============================================================
+验证汇总：16/16 通过
+全部验收点通过

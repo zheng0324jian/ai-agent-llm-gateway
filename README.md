@@ -1,75 +1,445 @@
 # AI Agent LLM Gateway
 
-> AI Agent 全栈工程师训练营课程作业 · 分阶段迭代项目
+> AI Agent 全栈工程师训练营 · 作业一：LLM 统一模型调用服务
 
-## 一、作业目标
+一个统一的 LLM 调用网关：对外只暴露一套 OpenAI 风格的 `/v1/chat/completions`，
+对内同时适配 **OpenAI Responses API** 与 **Anthropic Messages API** 两种上游协议。
+业务代码只改 `model` 别名，协议差异、重试、限流、结构化校验与调用记录都收敛在网关内部。
 
-构建一个统一的 LLM 调用网关：把不同模型供应商的接口差异收敛到一层适配中，对外提供一致、可观察、可治理的模型调用能力。
+## 一、能力概览
 
-分阶段目标：
-
-| 阶段 | 目标 | 状态 |
+| 编号 | 能力 | 实现要点 |
 | --- | --- | --- |
-| 阶段一 | 工程初始化：远程仓库、开源协议、README、.gitignore、分支规则 | 已完成 |
-| 阶段二 | 统一模型调用适配层：请求/响应模型统一、异常归一化 | 待开始 |
-| 阶段三 | 流式输出：SSE 转发、取消与断线续传 | 待开始 |
-| 阶段四 | 结构化输出：Schema 约束、校验与失败重试 | 待开始 |
-| 阶段五 | 网关治理：限流、重试、用量统计、审计与可观测性 | 待开始 |
+| A1 | 双协议、双模型 | `responses_provider` / `anthropic_provider` 两个独立 Adapter，按 `model` 别名路由 |
+| A2 | SSE 流式、TTFT、中断 | 统一 `data: {...}` 事件 + `data: [DONE]`，记录 `first_token_ms`，客户端断开时取消上游并记为 `cancelled` |
+| A3 | 结构化输出 | OpenAI 原生透传 `text.format`；Anthropic 走 Schema 提示 + 本地 `jsonschema` 校验 + 一次修复重试 |
+| A4 | Prompt 模板与版本 | SQLite 存储版本，Jinja2 沙箱渲染，禁止客户端提交模板正文，变量长度受限 |
+| A5 | 可观测性 | 每次调用写 `usage_events`，含 token、延迟、TTFT、重试、错误码、模板版本 |
+| A6 | 统一错误码 + 重试 | 稳定错误码体系 + 指数退避 + jitter，流式首包后不重试 |
+| A7 | 按模型限流 | 每个模型独立的令牌桶，超限返回 429 + `Retry-After` |
+| A8 | 错误场景回归 | 401 / 404 / 422 / 429 / 502 全部统一结构 |
+| A9 | 交付物 | README、pytest、`scripts/verify.py`、真实冒烟脚本、证据目录 |
 
-后续阶段的具体验收标准随课程推进补充，本表同步更新。
+## 二、架构
 
-## 二、实现步骤
-
-### 阶段一：工程初始化（已完成）
-
-1. 在 GitHub 创建公开仓库 `ai-agent-llm-gateway`，填写项目描述；
-2. 添加 MIT 协议文件 `LICENSE`；
-3. 添加本说明文档 `README.md`，记录作业目标、实现步骤与使用说明；
-4. 添加 `.gitignore`，过滤虚拟环境、缓存、日志、本地配置与密钥；
-5. 本地克隆仓库，校验 Git 身份（`user.name` / `user.email`）；
-6. 提交初始化文件并推送到 `main`；
-7. 配置 `main` 分支规则：禁止删除、禁止强制推送。
-
-## 三、使用说明
-
-### 环境要求
-
-- Git 2.30+
-- Python 3.11+（阶段二开始使用）
-
-### 获取代码
-
-```bash
-git clone https://github.com/zheng0324jian/ai-agent-llm-gateway.git
-cd ai-agent-llm-gateway
+```text
+                      ┌──────────────────────────────────────────────┐
+  Client              │            FastAPI Gateway                   │
+  (OpenAI 风格)        │                                              │
+     │  /v1/chat/...   │  ┌────────────┐   ┌──────────────────────┐   │
+     ├────────────────►│  │ 鉴权 + X-Request-ID 中间件            │   │
+     │                │  └─────┬──────┘   └──────────┬───────────┘   │
+     │                │        ▼                     ▼               │
+     │                │  ┌──────────┐         ┌──────────────┐       │
+     │                │  │ 参数校验  │         │  按模型限流   │       │
+     │                │  └────┬─────┘         └──────┬───────┘       │
+     │                │       ▼                      ▼               │
+     │                │  ┌──────────┐         ┌──────────────┐       │
+     │                │  │ Prompt   │         │  ModelRouter │       │
+     │                │  │ 渲染/版本 │         │  model→route │       │
+     │                │  └────┬─────┘         └──────┬───────┘       │
+     │                │       └────────┬─────────────┘               │
+     │                │                ▼                             │
+     │                │       ┌──────────────────┐                    │
+     │                │       │  GatewayService  │ 重试/退避/结构化校验 │
+     │                │       └────┬────────┬────┘                    │
+     │                │            ▼        ▼                         │
+     │                │  ┌──────────────┐ ┌───────────────────┐      │
+     │                │  │ OpenAI       │ │ Anthropic         │      │
+     │                │  │ Responses    │ │ Messages          │      │
+     │                │  │ Adapter      │ │ Adapter           │      │
+     │                │  └──────┬───────┘ └─────────┬─────────┘      │
+     │                │         │                    │               │
+     │                │         ▼                    ▼               │
+     │                │   POST /v1/responses   POST /v1/messages     │
+     │                │   Bearer 鉴权           x-api-key            │
+     │                │                                              │
+     │                │  ┌────────────────────────────────────────┐  │
+     │                │  │ UsageStore（SQLite）/ PromptStore      │  │
+     │                │  └────────────────────────────────────────┘  │
+     └────────────────┴──────────────────────────────────────────────┘
 ```
 
-### 当前可用内容
-
-阶段一只包含工程配置文件，暂无运行时代码。后续阶段新增运行入口后，会在此处补充安装、配置与启动命令。
-
-### 敏感信息约定
-
-- 任何 API Key、令牌一律通过环境变量或本地 `.env` 注入；
-- `.env` 已加入 `.gitignore`，禁止提交真实密钥；
-- 需要示例时只提交 `.env.example`。
-
-## 四、目录结构
+请求链路：`鉴权 → X-Request-ID → 参数校验 → 路由解析 → 限流 → Prompt 渲染
+→ Adapter 协议转换 → 上游调用（重试/退避）→ 结构化校验/修复 → 调用记录 → 统一响应`
 
 ```text
 ai-agent-llm-gateway/
-├── LICENSE        MIT 协议
-├── README.md      作业说明
-└── .gitignore     忽略规则
+├── app/
+│   ├── adapters/          # 协议适配层：openai_responses / anthropic_messages
+│   ├── api/routes.py      # HTTP 接口
+│   ├── core/              # 错误模型、限流、鉴权
+│   ├── services/          # gateway、router、structured、prompts、usage、db、sse
+│   ├── config.py          # YAML + 环境变量配置
+│   ├── schemas.py         # 统一请求/响应模型
+│   └── main.py            # create_app 与应用组装
+├── scripts/
+│   ├── verify.py          # 端到端验收脚本（mock 上游，无需真实 Key）
+│   └── smoke_real.py      # 真实上游冒烟（可选，需 .env）
+├── tests/                 # pytest（39 个用例）
+├── evidence/              # 验收证据
+├── gateway.example.yaml   # 配置模板
+└── .env.example           # 环境变量模板
 ```
 
-## 五、分支约定
+## 三、快速开始
+
+### 3.1 环境要求
+
+- Python 3.11+
+- 两个协议各自的上游 Base URL 与 API Key
+
+### 3.2 安装依赖
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install -e ".[dev]"
+```
+
+macOS / Linux：
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+```
+
+### 3.3 准备配置
+
+```powershell
+Copy-Item .env.example .env
+Copy-Item gateway.example.yaml gateway.yaml
+```
+
+在 `.env` 中填入真实上游信息（`gateway.yaml` 只引用变量名，不含密钥）：
+
+```dotenv
+GATEWAY_API_KEY=change-me
+RESPONSES_BASE_URL=https://your-responses-upstream.example.com
+RESPONSES_API_KEY=replace-with-real-key
+ANTHROPIC_BASE_URL=https://your-anthropic-upstream.example.com
+ANTHROPIC_API_KEY=replace-with-real-key
+```
+
+然后按实际上游模型 ID 修改 `gateway.yaml` 中 `models.pro.upstream_model` 与
+`models.flash.upstream_model`。
+
+### 3.4 启动
+
+```powershell
+.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+### 3.5 健康检查
+
+```bash
+curl -s http://localhost:8000/healthz
+curl -s http://localhost:8000/readyz
+curl -s http://localhost:8000/v1/models -H "Authorization: Bearer $GATEWAY_API_KEY"
+```
+
+`/healthz` 只需进程存活；`/readyz` 会实际探测数据库连接。
+
+## 四、环境变量
+
+| 变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `GATEWAY_API_KEY` | 是 | 调用方访问网关的 Key（不是上游 Key） |
+| `RESPONSES_BASE_URL` | 是 | OpenAI Responses 协议上游地址 |
+| `RESPONSES_API_KEY` | 是 | 对应上游 Key |
+| `ANTHROPIC_BASE_URL` | 是 | Anthropic Messages 协议上游地址 |
+| `ANTHROPIC_API_KEY` | 是 | 对应上游 Key |
+| `GATEWAY_CONFIG` | 否 | 覆盖配置文件路径，默认 `gateway.yaml` |
+
+`.env` 已在 `.gitignore` 中，`gateway.yaml` 也不会入库，仓库只保留 `.example` 模板。
+
+## 五、配置说明
+
+`gateway.yaml` 关键字段：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `database_url` | `data/gateway.db` | SQLite 路径，用于调用记录与 Prompt；测试用 `:memory:` |
+| `structured_max_repairs` | `1` | 结构化输出本地校验失败后的最多修复次数 |
+| `prompt_max_content_length` | `8000` | 单个模板正文最大长度 |
+| `prompt_max_variable_length` | `4000` | 单个模板变量最大长度 |
+| `request_timeout_seconds` | `180` | 网关整体请求超时 |
+| `retry.max_attempts` | `3` | **总尝试次数**（首次 + 最多 2 次重试） |
+| `retry.base_delay_seconds` | `0.5` | 指数退避基数 |
+| `retry.max_delay_seconds` | `8` | 单次退避上限 |
+| `retry.retry_statuses` | `[408,429,500,502,503,504]` | 可重试的上游状态码 |
+| `rate_limit.requests_per_minute` | `30` | 每模型每分钟补充令牌数 |
+| `rate_limit.burst` | `5` | 令牌桶容量（0 表示等于 RPM） |
+| `providers.*.structured_mode` | `prompt` | `prompt` = 本地校验；`native` = 透传上游结构化能力 |
+
+## 六、API 一览
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/healthz` | 存活探针 |
+| GET | `/readyz` | 就绪探针（含数据库） |
+| GET | `/v1/models` | 模型别名列表 |
+| POST | `/v1/chat/completions` | 统一调用（支持 `stream`） |
+| POST | `/v1/prompts` | 创建 Prompt 新版本 |
+| GET | `/v1/prompts` | Prompt 列表（最新/激活版本） |
+| GET | `/v1/prompts/{id}` | 按版本查询，默认激活版本 |
+| POST | `/v1/prompts/{id}/render` | 渲染预览 |
+| GET | `/admin/usage` | 最近调用记录，`limit` 1–200 |
+
+除健康检查外均需 `Authorization: Bearer <GATEWAY_API_KEY>`。
+
+## 七、调用示例
+
+### 7.1 双协议、双模型
+
+模型 A（OpenAI Responses 协议）：
+
+```bash
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "pro",
+    "messages": [{"role": "user", "content": "用一句话解释什么是 LLM Gateway"}],
+    "temperature": 0.2,
+    "max_tokens": 200
+  }'
+```
+
+模型 B（Anthropic Messages 协议）：只把 `model` 换成 `flash`，其余完全相同。
+响应结构一致，并通过 `provider` / `protocol` 暴露实际走的上游：
+
+```json
+{
+  "id": "8f0c...",
+  "object": "chat.completion",
+  "model": "flash",
+  "provider": "anthropic_provider",
+  "protocol": "anthropic_messages",
+  "upstream_model": "deepseek-v4-flash",
+  "choices": [
+    {
+      "index": 0,
+      "message": {"role": "assistant", "content": "..."},
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "input_tokens": 18,
+    "output_tokens": 42,
+    "total_tokens": 60,
+    "reasoning_tokens": 0,
+    "cached_tokens": 0
+  },
+  "parsed": null,
+  "gateway": {
+    "stream": false,
+    "latency_ms": 812.4,
+    "first_token_ms": null,
+    "retries": 0,
+    "repairs": 0
+  }
+}
+```
+
+### 7.2 SSE 流式
+
+```bash
+curl -N http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"pro","stream":true,"messages":[{"role":"user","content":"写三行关于秋天的短诗"}]}'
+```
+
+输出形如：
+
+```text
+data: {"id":"...","object":"chat.completion.chunk","model":"pro","provider":"responses_provider","protocol":"openai_responses","choices":[{"index":0,"delta":{"content":"秋天"},"finish_reason":null}]}
+
+data: {"id":"...","object":"chat.completion.chunk","model":"pro","provider":"responses_provider","protocol":"openai_responses","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"input_tokens":18,"output_tokens":42,"total_tokens":60,"reasoning_tokens":0,"cached_tokens":0}}
+
+data: [DONE]
+```
+
+- 响应头包含 `X-Request-ID`，也可用同名请求头透传自定义 ID。
+- 首包发出后发生上游错误，不会重试或切换模型，而是推送统一错误事件 + `data: [DONE]`。
+- 客户端提前断开时，网关取消上游请求，调用记录状态为 `cancelled`、`status_code=499`。
+
+### 7.3 结构化输出
+
+```bash
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "flash",
+    "messages": [{"role": "user", "content": "提取姓名和年龄：Ada，36岁"}],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "person",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+          "required": ["name", "age"],
+          "additionalProperties": false
+        }
+      }
+    }
+  }'
+```
+
+校验通过时 `parsed` 字段直接给出解析后的对象；`choices[0].message.content` 保留原始 JSON 文本。
+Anthropic 上游默认走「Schema 提示 + 本地校验 + 修复重试」，修复次数记录在 `gateway.repairs`；
+连续失败返回 422 `invalid_model_output`。
+
+### 7.4 Prompt 模板与版本
+
+```bash
+# v1
+curl -s -X POST http://localhost:8000/v1/prompts \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H "Content-Type: application/json" \
+  -d '{"id":"reviewer","name":"代码审查助手","role":"system",
+       "content":"你是 {{ language }} 代码审查助手，重点关注 {{ focus }}。","activate":true}'
+
+# v2（同 id 自动递增版本）
+curl -s -X POST http://localhost:8000/v1/prompts \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H "Content-Type: application/json" \
+  -d '{"id":"reviewer","name":"代码审查助手","role":"system",
+       "content":"你是资深 {{ language }} 审查员，只输出风险清单，重点关注 {{ focus }}。","activate":true}'
+
+# 渲染预览
+curl -s -X POST http://localhost:8000/v1/prompts/reviewer/render \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H "Content-Type: application/json" \
+  -d '{"version":1,"variables":{"language":"Python","focus":"并发安全"}}'
+```
+
+在模型请求中引用（不传 `version` 时用激活版本）：
+
+```bash
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "model": "pro",
+    "messages": [{"role": "user", "content": "审查这段代码：..."}],
+    "gateway_prompt": {"id": "reviewer", "version": 1,
+                       "variables": {"language": "Python", "focus": "并发安全"}}
+  }'
+```
+
+模板由服务端托管，客户端只能引用 `id + version + variables`，无法提交模板正文；
+渲染使用 `SandboxedEnvironment` + `StrictUndefined`，缺少变量返回 422，变量内容不会被二次渲染。
+
+### 7.5 调用记录
+
+```bash
+curl -s 'http://localhost:8000/admin/usage?limit=10' \
+  -H "Authorization: Bearer $GATEWAY_API_KEY"
+```
+
+每条记录包含 `request_id`、`model` / `requested_model`、`provider`、`protocol`、
+`upstream_model`、`stream`、`status`、`status_code`、`input_tokens`、`output_tokens`、
+`total_tokens`、`reasoning_tokens`、`cached_tokens`、`latency_ms`、`first_token_ms`、
+`retries`、`repairs`、`error_type`、`error_code`、`prompt_id`、`prompt_version`、`created_at`。
+
+### 7.6 重试与限流
+
+- 重试：仅对 `retry_statuses` 中的状态码、网络错误与超时生效；`max_attempts=3` 表示
+  **总共最多尝试 3 次**（首次 + 2 次重试），退避为 `base * 2^(n-1)` 加 10% 抖动，
+  受 `max_delay_seconds` 上限约束。上游 400/401/403/404 不重试。
+- 限流：每个模型一个独立令牌桶。超限返回 429，响应头带 `Retry-After`：
+  ```json
+  {
+    "error": {
+      "message": "模型 pro 请求过于频繁，请 1 秒后重试",
+      "type": "rate_limit_error",
+      "code": "rate_limit_exceeded",
+      "param": null
+    },
+    "request_id": "..."
+  }
+  ```
+  `pro` 被限流时 `flash` 不受影响。
+
+## 八、统一错误码
+
+所有错误统一为：
+
+```json
+{
+  "error": {"message": "...", "type": "...", "code": "...", "param": null},
+  "request_id": "..."
+}
+```
+
+| HTTP | `type` | `code` | 触发场景 | 可重试 |
+| --- | --- | --- | --- | --- |
+| 401 | `auth_error` | `invalid_api_key` | 网关 Key 缺失或错误 | 否 |
+| 404 | `invalid_request_error` | `model_not_found` | `model` 别名不存在 | 否 |
+| 404 | `invalid_request_error` | `prompt_not_found` | 模板 id / 版本不存在 | 否 |
+| 422 | `invalid_request_error` | `invalid_request` | 参数校验失败（缺 `messages` 等） | 否 |
+| 422 | `invalid_request_error` | `prompt_template_invalid` | 模板语法错误 | 否 |
+| 422 | `invalid_request_error` | `prompt_render_error` | 模板缺变量或渲染失败 | 否 |
+| 422 | `upstream_error` | `upstream_invalid_request` | 上游 400，请求本身有误 | 否 |
+| 422 | `invalid_model_output` | `invalid_model_output` | 结构化输出修复后仍不合法 | 否 |
+| 422 | `content_filtered` | `content_filtered` | 上游内容安全拦截 | 否 |
+| 429 | `rate_limit_error` | `rate_limit_exceeded` | 超出该模型配额 | 是（带 `Retry-After`） |
+| 502 | `upstream_error` | `upstream_error` | 上游 5xx / 网络异常 | 是 |
+| 502 | `upstream_error` | `upstream_auth_error` | 上游 401/403 | 否 |
+| 502 | `stream_aborted` | `stream_aborted` | 流中断 / 客户端断开 | 否 |
+| 504 | `upstream_error` | `upstream_timeout` | 上游超时 | 是 |
+
+错误响应不会包含上游 Key、堆栈或内部文件路径。
+
+## 九、测试与验证
+
+### 9.1 单元与集成测试（无需真实 Key）
+
+```powershell
+.venv\Scripts\python -m pytest -q
+.venv\Scripts\python -m ruff check .
+```
+
+测试通过 `create_app(config=..., http_client=...)` 注入 `httpx.MockTransport`，
+同时模拟两种上游协议，覆盖适配、流式、结构化修复、Prompt、限流、重试与错误码。
+
+### 9.2 端到端验收脚本（无需真实 Key）
+
+```powershell
+.venv\Scripts\python scripts\verify.py
+```
+
+在进程内启动应用与 mock 上游，逐项覆盖 A1–A8，输出 `[PASS] / [FAIL]` 与汇总；
+全部通过时退出码为 0，任一失败为 1，可重复运行。
+
+### 9.3 真实上游冒烟（可选，消耗 Token）
+
+先填好 `.env` 并启动服务，再执行：
+
+```powershell
+.venv\Scripts\python scripts\smoke_real.py
+.venv\Scripts\python scripts\smoke_real.py --models pro --skip-stream
+```
+
+脚本会依次验证健康检查、双模型调用、流式、结构化、Prompt 与调用记录。
+真实冒烟不在 pytest 中运行，CI/测试不依赖任何真实 Key。
+
+## 十、已知限制
+
+- 限流与令牌桶为单进程内存实现，重启即重置，多副本之间不共享。
+- 调用记录与 Prompt 存于本地 SQLite，未做多实例共享与迁移工具。
+- 未实现熔断器、跨模型 fallback、成本估算与断线续传（P1 加分项）。
+- 结构化 `json_object` 模式只保证输出为 JSON，不保证符合具体 Schema。
+- 流式已发出首包后不做重试或切换模型，只能向客户端推送错误事件。
+- 上游模型 ID 需与 `gateway.yaml` 中 `upstream_model` 一致，网关不做自动发现。
+
+## 十一、分支约定
 
 | 分支 | 用途 |
 | --- | --- |
 | `main` | 稳定分支，仅接受已完成并自测的提交，禁止删除与强制推送 |
 | `feature/*` | 阶段性功能开发，完成后合并回 `main` |
 
-## 六、开源协议
+## 十二、开源协议
 
 本项目采用 [MIT](LICENSE) 协议。
