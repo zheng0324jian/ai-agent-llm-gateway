@@ -140,6 +140,8 @@ class MockUpstream:
         self.responses_failures = 0
         self.responses_error_status: int | None = None
         self.invalid_structured = 0
+        self.truncated_structured = 0
+        self.omit_responses_terminal = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content or b"{}")
@@ -151,11 +153,15 @@ class MockUpstream:
             return self._anthropic(payload)
         return httpx.Response(404, json={"error": {"message": f"未知上游路径 {path}"}})
 
-    def _structured_text(self) -> str:
+    def _structured_output(self) -> tuple[str, bool]:
+        """返回 (正文, 是否被长度截断)。"""
+        if self.truncated_structured > 0:
+            self.truncated_structured -= 1
+            return '{"title": "已被截断", "score": 5} 后续内容被截断 {', True
         if self.invalid_structured > 0:
             self.invalid_structured -= 1
-            return '{"title": "缺少分数"}'
-        return json.dumps(VALID_JSON, ensure_ascii=False)
+            return '{"title": "缺少分数"}', False
+        return json.dumps(VALID_JSON, ensure_ascii=False), False
 
     def _responses(self, payload: dict[str, Any]) -> httpx.Response:
         if self.responses_error_status is not None:
@@ -166,16 +172,22 @@ class MockUpstream:
             self.responses_failures -= 1
             return httpx.Response(503, json={"error": {"message": "mock 上游不可用"}})
         if payload.get("stream"):
-            return httpx.Response(
-                200, content=_sse(RESPONSES_STREAM), headers={"Content-Type": "text/event-stream"}
+            events = (
+                RESPONSES_STREAM[:-1] if self.omit_responses_terminal else RESPONSES_STREAM
             )
-        text = self._structured_text() if "text" in payload else "这是来自 pro 的回答"
+            return httpx.Response(
+                200, content=_sse(events), headers={"Content-Type": "text/event-stream"}
+            )
+        if "text" in payload:
+            text, truncated = self._structured_output()
+        else:
+            text, truncated = "这是来自 pro 的回答", False
         return httpx.Response(
             200,
             json={
                 "id": "resp_verify",
                 "object": "response",
-                "status": "completed",
+                "status": "incomplete" if truncated else "completed",
                 "output": [
                     {
                         "type": "message",
@@ -199,7 +211,10 @@ class MockUpstream:
             )
         system = payload.get("system") or ""
         structured = "JSON" in system or "json" in system
-        text = self._structured_text() if structured else "这是来自 flash 的回答"
+        if structured:
+            text, truncated = self._structured_output()
+        else:
+            text, truncated = "这是来自 flash 的回答", False
         return httpx.Response(
             200,
             json={
@@ -207,7 +222,7 @@ class MockUpstream:
                 "type": "message",
                 "role": "assistant",
                 "content": [{"type": "text", "text": text}],
-                "stop_reason": "end_turn",
+                "stop_reason": "max_tokens" if truncated else "end_turn",
                 "usage": {"input_tokens": 9, "output_tokens": 5},
             },
         )
@@ -326,6 +341,26 @@ class Verifier:
             )
         return "；".join(details)
 
+    async def check_stream_terminal_required(self) -> str:
+        self.mock.omit_responses_terminal = True
+        try:
+            response = await self.chat(
+                model="pro",
+                stream=True,
+                messages=[{"role": "user", "content": "写两行诗"}],
+            )
+            assert response.status_code == 200, response.text
+            lines = [line[6:] for line in response.text.splitlines() if line.startswith("data: ")]
+            assert lines[-1] == "[DONE]", response.text[-200:]
+            payloads = [json.loads(line) for line in lines[:-1]]
+            assert payloads[-1]["error"]["code"] == "stream_aborted", payloads[-1]
+            record = await self._usage_record(response.headers["x-request-id"])
+            assert record["status"] == "error", record
+            assert record["error_code"] == "stream_aborted", record
+        finally:
+            self.mock.omit_responses_terminal = False
+        return "上游未发成功终态就 EOF 时记录 error + stream_aborted，不再伪造 stop 成功"
+
     async def check_cancel(self) -> str:
         container = self.app.state.container
         request = UnifiedRequest(
@@ -387,6 +422,17 @@ class Verifier:
         assert response.status_code == 422, response.text
         assert response.json()["error"]["code"] == "invalid_model_output"
         return "连续非法输出返回 422 + invalid_model_output"
+
+    async def check_structured_truncated(self) -> str:
+        self.mock.truncated_structured = 2
+        response = await self.chat(
+            model="pro",
+            messages=[{"role": "user", "content": "评价一下这个网关"}],
+            response_format=SCHEMA_FORMAT,
+        )
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "invalid_model_output"
+        return "长度截断正文中的局部 JSON 不再被接受，修复后仍失败返回 422"
 
     async def check_prompts(self) -> str:
         v1 = await self.client.post(
@@ -528,6 +574,13 @@ class Verifier:
         assert delay_1 < delay_2 < delay_3, (delay_1, delay_2, delay_3)
         return "503×2 后成功，retries=2；退避间隔随尝试次数递增"
 
+    async def check_backoff_cap(self) -> str:
+        gateway = self.app.state.container.gateway
+        max_delay = self.app.state.container.config.retry.max_delay_seconds
+        samples = [gateway._backoff_delay(10) for _ in range(200)]
+        assert max(samples) <= max_delay, (max(samples), max_delay)
+        return f"max_delay_seconds={max_delay}，200 次采样（含抖动）均未超过上限"
+
     async def check_no_retry_on_400(self) -> str:
         before = len(self.mock.calls)
         self.mock.responses_error_status = 400
@@ -541,6 +594,9 @@ class Verifier:
         unknown = await self.chat(model="not-exist", messages=[{"role": "user", "content": "hi"}])
         assert unknown.status_code == 404, unknown.text
         assert unknown.json()["error"]["code"] == "model_not_found"
+        record = await self._usage_record(unknown.headers["x-request-id"])
+        assert record["status"] == "error", record
+        assert record["error_code"] == "model_not_found", record
         invalid = await self.client.post(
             "/v1/chat/completions", headers=AUTH, json={"model": "pro"}
         )
@@ -550,7 +606,7 @@ class Verifier:
             model="not-exist", stream=True, messages=[{"role": "user", "content": "hi"}]
         )
         assert stream_unknown.status_code == 404, stream_unknown.text
-        return "未知模型 404（流式同样在建立 SSE 前返回），缺 messages 422"
+        return "未知模型 404 且写入失败记录；流式同样在建立 SSE 前返回 404；缺 messages 422"
 
 
 async def check_rate_limit(mock: MockUpstream) -> str:
@@ -562,6 +618,9 @@ async def check_rate_limit(mock: MockUpstream) -> str:
     app = create_app(config=config, http_client=upstream)
     try:
         async with app.router.lifespan_context(app):
+            limiter = app.state.container.limiter
+            clock = [1000.0]
+            limiter._clock = lambda: clock[0]
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
                 first = await client.post(
@@ -574,6 +633,15 @@ async def check_rate_limit(mock: MockUpstream) -> str:
                     headers=AUTH,
                     json={"model": "pro", "messages": [{"role": "user", "content": "hi"}]},
                 )
+                stream_blocked = await client.post(
+                    "/v1/chat/completions",
+                    headers=AUTH,
+                    json={
+                        "model": "pro",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
                 other = await client.post(
                     "/v1/chat/completions",
                     headers=AUTH,
@@ -581,13 +649,25 @@ async def check_rate_limit(mock: MockUpstream) -> str:
                 )
                 assert first.status_code == 200, first.text
                 assert second.status_code == 429, second.text
-                assert second.json()["error"]["code"] == "rate_limit_exceeded"
+                assert second.json()["error"]["code"] == "gateway_rate_limited"
                 retry_after = second.headers.get("retry-after")
                 assert retry_after is not None and int(retry_after) >= 1
+                # 流式请求在建立 SSE 前就被拒绝，HTTP 状态必须是 429
+                assert stream_blocked.status_code == 429, stream_blocked.text
+                assert stream_blocked.headers["content-type"].startswith("application/json")
+                assert stream_blocked.json()["error"]["code"] == "gateway_rate_limited"
                 assert other.status_code == 200, other.text
+
+                clock[0] += 61.0  # 1 req/min 的桶回填一个令牌
+                recovered = await client.post(
+                    "/v1/chat/completions",
+                    headers=AUTH,
+                    json={"model": "pro", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                assert recovered.status_code == 200, recovered.text
     finally:
         await upstream.aclose()
-    return "pro 超出配额 429 + Retry-After；flash 使用独立桶不受影响"
+    return "pro 普通/流式均 429 + Retry-After；flash 独立桶可用；配额回填后恢复"
 
 
 async def main() -> int:
@@ -619,6 +699,7 @@ async def main() -> int:
                     "A2 SSE 流式",
                     [
                         ("双模型流式与 TTFT", verifier.check_streaming),
+                        ("无终态 EOF", verifier.check_stream_terminal_required),
                         ("客户端中断", verifier.check_cancel),
                     ],
                 )
@@ -628,6 +709,7 @@ async def main() -> int:
                         ("原生 Schema 透传", verifier.check_structured_native),
                         ("Schema 提示 + 修复", verifier.check_structured_repair),
                         ("修复失败兜底", verifier.check_structured_failure),
+                        ("截断正文拒绝", verifier.check_structured_truncated),
                     ],
                 )
                 await verifier.run(
@@ -641,6 +723,7 @@ async def main() -> int:
                     "A5 / A6 观测与重试",
                     [
                         ("指数退避重试", verifier.check_retry),
+                        ("退避上限", verifier.check_backoff_cap),
                         ("错误不重试", verifier.check_no_retry_on_400),
                         ("调用记录", verifier.check_observability),
                     ],

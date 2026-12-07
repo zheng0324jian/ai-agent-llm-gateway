@@ -1,51 +1,6 @@
-============================= test session starts =============================
-platform win32 -- Python 3.11.0, pytest-9.2.0, pluggy-1.7.0 -- D:\work\company\myself\git\ai-agent-llm-gateway\.venv\Scripts\python.exe
-cachedir: .pytest_cache
-rootdir: D:\work\company\myself\git\ai-agent-llm-gateway
-configfile: pyproject.toml
-testpaths: tests
-plugins: anyio-4.16.0, asyncio-1.4.1.post1
-asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
-collecting ... collected 39 items
+...........................................................              [100%]
+59 passed in 0.69s
+C:\Users\Administrator\.cache\llm-gateway-venv\Lib\site-packages\pytest_asyncio\plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
 
-tests/test_adapters.py::test_responses_protocol_request_and_response PASSED [  2%]
-tests/test_adapters.py::test_anthropic_protocol_request_and_response PASSED [  5%]
-tests/test_adapters.py::test_finish_reason_mapping PASSED                [  7%]
-tests/test_adapters.py::test_models_and_auth PASSED                      [ 10%]
-tests/test_adapters.py::test_unknown_model_returns_404 PASSED            [ 12%]
-tests/test_adapters.py::test_url_join_handles_v1_suffix PASSED           [ 15%]
-tests/test_prompts.py::test_prompt_versions_and_activation PASSED        [ 17%]
-tests/test_prompts.py::test_prompt_render_and_missing_variable PASSED    [ 20%]
-tests/test_prompts.py::test_prompt_injection_variable_is_not_executed PASSED [ 23%]
-tests/test_prompts.py::test_prompt_template_limits_and_unknown_id PASSED [ 25%]
-tests/test_prompts.py::test_gateway_prompt_is_injected_as_system_message PASSED [ 28%]
-tests/test_prompts.py::test_unknown_prompt_in_request_returns_404 PASSED [ 30%]
-tests/test_resilience.py::test_retry_on_5xx_then_success PASSED          [ 33%]
-tests/test_resilience.py::test_retry_exhausted_returns_502 PASSED        [ 35%]
-tests/test_resilience.py::test_400_is_not_retried PASSED                 [ 38%]
-tests/test_resilience.py::test_timeout_is_retried_and_mapped_to_504 PASSED [ 41%]
-tests/test_resilience.py::test_rate_limit_is_per_model PASSED            [ 43%]
-tests/test_resilience.py::test_upstream_auth_error_is_not_retried PASSED [ 46%]
-tests/test_resilience.py::test_invalid_request_is_rejected_before_upstream PASSED [ 48%]
-tests/test_resilience.py::test_health_and_readiness PASSED               [ 51%]
-tests/test_streaming.py::test_openai_responses_stream PASSED             [ 53%]
-tests/test_streaming.py::test_anthropic_stream_and_usage_merge PASSED    [ 56%]
-tests/test_streaming.py::test_stream_error_event_then_done PASSED        [ 58%]
-tests/test_streaming.py::test_stream_client_disconnect_records_cancelled PASSED [ 61%]
-tests/test_streaming.py::test_split_events_handles_crlf_and_partial_buffer PASSED [ 64%]
-tests/test_streaming.py::test_split_events_ignores_comments PASSED       [ 66%]
-tests/test_streaming.py::test_sse_helper_is_parseable PASSED             [ 69%]
-tests/test_structured.py::test_responses_native_structured_output PASSED [ 71%]
-tests/test_structured.py::test_anthropic_structured_uses_prompt_and_validates_locally PASSED [ 74%]
-tests/test_structured.py::test_structured_repair_then_success PASSED     [ 76%]
-tests/test_structured.py::test_structured_repair_exhausted_returns_422 PASSED [ 79%]
-tests/test_structured.py::test_json_object_mode_requires_parseable_json PASSED [ 82%]
-tests/test_structured.py::test_invalid_schema_is_reported PASSED         [ 84%]
-tests/test_structured.py::test_structured_helpers PASSED                 [ 87%]
-tests/test_usage.py::test_usage_record_for_successful_call PASSED        [ 89%]
-tests/test_usage.py::test_usage_record_for_failed_call PASSED            [ 92%]
-tests/test_usage.py::test_usage_limit_parameter PASSED                   [ 94%]
-tests/test_usage.py::test_custom_request_id_is_respected PASSED          [ 97%]
-tests/test_usage.py::test_usage_requires_auth PASSED                     [100%]
-
-============================= 39 passed in 0.67s ==============================
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))

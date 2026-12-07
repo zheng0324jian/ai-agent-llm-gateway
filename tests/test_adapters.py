@@ -130,6 +130,23 @@ async def test_finish_reason_mapping() -> None:
         assert response.json()["choices"][0]["finish_reason"] == "length"
 
 
+async def test_responses_missing_status_is_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = responses_payload("没有终态")
+        payload.pop("status")
+        return httpx.Response(200, json=payload)
+
+    async with gateway_client(handler) as (client, _):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=auth_headers(),
+            json={"model": "pro", "messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "upstream_error"
+
+
 async def test_models_and_auth() -> None:
     def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover - 不应被调用
         raise AssertionError("模型列表不应调用上游")

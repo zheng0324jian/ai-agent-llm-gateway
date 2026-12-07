@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.errors import GatewayError
 from app.core.security import verify_gateway_key
 from app.schemas import UnifiedRequest, completion_payload
 
@@ -78,9 +79,16 @@ async def chat_completions(
     container = request.app.state.container
     request_id = request.state.request_id
 
+    # 未知模型与本地配额都在建立响应（尤其是 SSE）前检查，确保能以 4xx 返回并被记账
+    route = None
+    try:
+        route = container.router.resolve(payload.model)
+        await container.limiter.acquire(payload.model)
+    except GatewayError as exc:
+        await container.gateway.record_rejection(payload, request_id, exc, route)
+        raise
+
     if payload.stream:
-        # 提前解析模型，让未知模型在建立 SSE 连接前就以 404 返回
-        container.router.resolve(payload.model)
         return StreamingResponse(
             container.gateway.stream(payload, request_id),
             media_type="text/event-stream",

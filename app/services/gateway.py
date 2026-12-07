@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
 import random
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -20,7 +22,6 @@ from app.core.errors import (
     UpstreamError,
     UpstreamTimeoutError,
 )
-from app.core.rate_limit import ModelRateLimiter
 from app.schemas import (
     AdapterResult,
     Message,
@@ -54,6 +55,7 @@ def _add_usage(left: Usage, right: Usage | None) -> Usage:
         total_tokens=left.total_tokens + right.total_tokens,
         reasoning_tokens=left.reasoning_tokens + right.reasoning_tokens,
         cached_tokens=left.cached_tokens + right.cached_tokens,
+        reported=left.reported or right.reported,
     ).normalized()
 
 
@@ -69,7 +71,17 @@ def _merge_usage(left: Usage, right: Usage | None) -> Usage:
         total_tokens=max(left.total_tokens, right.total_tokens, input_tokens + output_tokens),
         reasoning_tokens=max(left.reasoning_tokens, right.reasoning_tokens),
         cached_tokens=max(left.cached_tokens, right.cached_tokens),
+        reported=left.reported or right.reported,
     ).normalized()
+
+
+@dataclass(slots=True)
+class _CallStats:
+    """请求生命周期内共享的记账状态，失败路径也能保留已发生的尝试与用量。"""
+
+    retries: int = 0
+    repairs: int = 0
+    usage: Usage = field(default_factory=Usage)
 
 
 def join_url(base_url: str, path: str) -> str:
@@ -99,7 +111,6 @@ class GatewayService:
         router: ModelRouter,
         usage_store: UsageStore,
         prompt_store: PromptStore,
-        limiter: ModelRateLimiter,
         *,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -108,19 +119,16 @@ class GatewayService:
         self.router = router
         self.usage_store = usage_store
         self.prompt_store = prompt_store
-        self.limiter = limiter
         self._sleep = sleeper
 
     # ------------------------------------------------------------------ 非流式
 
     async def complete(self, request: UnifiedRequest, request_id: str) -> UnifiedResponse:
         started = time.perf_counter()
-        route = self.router.resolve(request.model)
+        route: ModelRoute | None = None
+        stats = _CallStats()
         status = "success"
         error: GatewayError | None = None
-        retries = 0
-        repairs = 0
-        usage = Usage()
         prompt_id: str | None = None
         prompt_version: int | None = None
         content = ""
@@ -128,19 +136,15 @@ class GatewayService:
         finish_reason: str | None = None
 
         try:
-            await self.limiter.acquire(request.model)
+            route = self.router.resolve(request.model)
             prepared, prompt_id, prompt_version = await self.prepare(request, route)
-            result, retries = await self._call_with_retry(route, prepared)
-            usage = _add_usage(usage, result.usage)
+            result = await self._call_with_retry(route, prepared, stats)
+            stats.usage = _add_usage(stats.usage, result.usage)
             content = result.content
             finish_reason = result.finish_reason
 
             if prepared.response_format is not None:
-                result, parsed, repairs, repair_retries, repair_usage = (
-                    await self._repair_until_valid(route, prepared, result)
-                )
-                retries += repair_retries
-                usage = _add_usage(usage, repair_usage)
+                result, parsed = await self._repair_until_valid(route, prepared, result, stats)
                 content = result.content
                 finish_reason = result.finish_reason
 
@@ -153,10 +157,10 @@ class GatewayService:
                 content=content,
                 parsed=parsed,
                 finish_reason=finish_reason,
-                usage=usage,
+                usage=stats.usage,
                 latency_ms=(time.perf_counter() - started) * 1000,
-                retries=retries,
-                repairs=repairs,
+                retries=stats.retries,
+                repairs=stats.repairs,
                 stream=False,
             )
         except GatewayError as exc:
@@ -171,22 +175,23 @@ class GatewayService:
                 UsageEvent(
                     request_id=request_id,
                     model=request.model,
-                    provider=route.provider_name,
-                    protocol=route.adapter.protocol,
-                    upstream_model=route.model.upstream_model,
+                    provider=route.provider_name if route else "",
+                    protocol=route.adapter.protocol if route else "",
+                    upstream_model=route.model.upstream_model if route else "",
                     stream=False,
                     status=status,
                     status_code=(
                         error.status_code if error else (499 if status == "cancelled" else 200)
                     ),
-                    input_tokens=usage.input_tokens,
-                    output_tokens=usage.output_tokens,
-                    total_tokens=usage.total_tokens,
-                    reasoning_tokens=usage.reasoning_tokens,
-                    cached_tokens=usage.cached_tokens,
+                    input_tokens=stats.usage.input_tokens,
+                    output_tokens=stats.usage.output_tokens,
+                    total_tokens=stats.usage.total_tokens,
+                    reasoning_tokens=stats.usage.reasoning_tokens,
+                    cached_tokens=stats.usage.cached_tokens,
+                    usage_reported=stats.usage.reported,
                     latency_ms=(time.perf_counter() - started) * 1000,
-                    retries=retries,
-                    repairs=repairs,
+                    retries=stats.retries,
+                    repairs=stats.repairs,
                     error_type=error.error_type if error else None,
                     error_code=error.code if error else None,
                     prompt_id=prompt_id,
@@ -194,73 +199,99 @@ class GatewayService:
                 )
             )
 
+    async def record_rejection(
+        self,
+        request: UnifiedRequest,
+        request_id: str,
+        error: GatewayError,
+        route: ModelRoute | None = None,
+    ) -> None:
+        """记录在进入上游调用前就被拒绝的请求（未知模型、本地限流等）。"""
+        await self._safe_record(
+            UsageEvent(
+                request_id=request_id,
+                model=request.model,
+                provider=route.provider_name if route else "",
+                protocol=route.adapter.protocol if route else "",
+                upstream_model=route.model.upstream_model if route else "",
+                stream=request.stream,
+                status="error",
+                status_code=error.status_code,
+                error_type=error.error_type,
+                error_code=error.code,
+            )
+        )
+
     async def _repair_until_valid(
         self,
         route: ModelRoute,
         request: UnifiedRequest,
         first: AdapterResult,
-    ) -> tuple[AdapterResult, Any, int, int, Usage]:
+        stats: _CallStats,
+    ) -> tuple[AdapterResult, Any]:
         assert request.response_format is not None
         schema = request.response_format.json_schema
         base_messages = list(request.messages)
         current = first
-        repairs = 0
-        retries = 0
-        extra_usage = Usage()
 
         while True:
-            errors: list[str]
             parsed: Any = None
-            try:
-                parsed = extract_json(current.content)
-                errors = validate_instance(parsed, schema) if schema is not None else []
-            except ValueError as exc:
-                errors = [str(exc)]
+            if current.finish_reason == "length":
+                # 长度截断时即使恰好能解析出局部 JSON，也不能当作完整结果
+                errors = ["响应因达到长度上限被截断，JSON 不完整"]
+            else:
+                try:
+                    parsed = extract_json(current.content)
+                    errors = validate_instance(parsed, schema) if schema is not None else []
+                except ValueError as exc:
+                    errors = [str(exc)]
 
             if not errors:
-                return current, parsed, repairs, retries, extra_usage
+                # 成功时把正文规范化为解析后的 JSON，避免 parsed 合法但 content 是非法原文
+                normalized = json.dumps(parsed, ensure_ascii=False)
+                if normalized != current.content:
+                    current = current.model_copy(update={"content": normalized})
+                return current, parsed
 
-            if repairs >= self.config.structured_max_repairs:
+            if stats.repairs >= self.config.structured_max_repairs:
                 raise StructuredOutputError(
                     "模型输出不符合 JSON Schema: " + "; ".join(errors[:3]),
                     param="response_format",
                 )
 
-            repairs += 1
+            stats.repairs += 1
             repair_request = request.model_copy(
                 update={"messages": repair_messages(base_messages, current.content, errors)}
             )
-            current, attempt_retries = await self._call_with_retry(route, repair_request)
-            retries += attempt_retries
-            extra_usage = _add_usage(extra_usage, current.usage)
+            current = await self._call_with_retry(route, repair_request, stats)
+            stats.usage = _add_usage(stats.usage, current.usage)
 
     async def _call_with_retry(
-        self, route: ModelRoute, request: UnifiedRequest
-    ) -> tuple[AdapterResult, int]:
+        self, route: ModelRoute, request: UnifiedRequest, stats: _CallStats
+    ) -> AdapterResult:
         retry_cfg = self.config.retry
-        retries = 0
         attempt = 0
         while True:
             attempt += 1
             try:
                 data = await self._post_json(route, request)
-                return route.adapter.parse_response(data), retries
+                return route.adapter.parse_response(data)
             except GatewayError as exc:
                 if not exc.retryable or attempt >= retry_cfg.max_attempts:
                     raise
-                retries += 1
+                stats.retries += 1
                 await self._sleep(self._backoff_delay(attempt))
             except httpx.TimeoutException as exc:
                 if attempt >= retry_cfg.max_attempts:
                     raise UpstreamTimeoutError(
                         f"调用上游超时（{route.provider.timeout_seconds}s）"
                     ) from exc
-                retries += 1
+                stats.retries += 1
                 await self._sleep(self._backoff_delay(attempt))
             except httpx.TransportError as exc:
                 if attempt >= retry_cfg.max_attempts:
                     raise UpstreamError(f"上游网络错误: {exc}") from exc
-                retries += 1
+                stats.retries += 1
                 await self._sleep(self._backoff_delay(attempt))
 
     async def _post_json(self, route: ModelRoute, request: UnifiedRequest) -> dict[str, Any]:
@@ -284,13 +315,14 @@ class GatewayService:
     def _backoff_delay(self, attempt: int) -> float:
         cfg = self.config.retry
         delay = min(cfg.max_delay_seconds, cfg.base_delay_seconds * (2 ** (attempt - 1)))
-        return delay + random.uniform(0, delay * 0.1)
+        # 先加抖动，再统一受上限约束，保证实际等待永不超过 max_delay_seconds
+        return min(cfg.max_delay_seconds, delay + random.uniform(0, delay * 0.1))
 
     # -------------------------------------------------------------------- 流式
 
     async def stream(self, request: UnifiedRequest, request_id: str) -> AsyncIterator[str]:
         started = time.perf_counter()
-        route = self.router.resolve(request.model)
+        route: ModelRoute | None = None
         status = "success"
         error: GatewayError | None = None
         retries = 0
@@ -301,7 +333,7 @@ class GatewayService:
         emitted = False
 
         try:
-            await self.limiter.acquire(request.model)
+            route = self.router.resolve(request.model)
             prepared, prompt_id, prompt_version = await self.prepare(request, route)
             retry_cfg = self.config.retry
             attempt = 0
@@ -361,9 +393,9 @@ class GatewayService:
                 UsageEvent(
                     request_id=request_id,
                     model=request.model,
-                    provider=route.provider_name,
-                    protocol=route.adapter.protocol,
-                    upstream_model=route.model.upstream_model,
+                    provider=route.provider_name if route else "",
+                    protocol=route.adapter.protocol if route else "",
+                    upstream_model=route.model.upstream_model if route else "",
                     stream=True,
                     status=status,
                     status_code=(
@@ -376,6 +408,7 @@ class GatewayService:
                     total_tokens=usage.total_tokens,
                     reasoning_tokens=usage.reasoning_tokens,
                     cached_tokens=usage.cached_tokens,
+                    usage_reported=usage.reported,
                     latency_ms=(time.perf_counter() - started) * 1000,
                     first_token_ms=first_token_ms,
                     retries=retries,
@@ -407,8 +440,10 @@ class GatewayService:
 
             buffer = ""
             done = False
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             async for raw in response.aiter_bytes():
-                buffer += raw.decode("utf-8", errors="replace")
+                # 增量解码：中文字符跨网络块时不会产生替换字符
+                buffer += decoder.decode(raw, final=False)
                 events, buffer = split_events(buffer)
                 for event_name, raw_data in events:
                     data = decode_data(raw_data)
@@ -443,6 +478,10 @@ class GatewayService:
                         break
                 if done:
                     break
+
+            if not done:
+                # 未收到协议成功终态（例如正文后断流），不能当作正常结束
+                raise StreamAbortedError("上游流在发送成功终态前结束", retryable=True)
 
             yield StreamItem(
                 payload=_sse(

@@ -41,6 +41,7 @@ async def test_usage_record_for_successful_call() -> None:
     assert record["total_tokens"] == 18
     assert record["reasoning_tokens"] == 3
     assert record["cached_tokens"] == 2
+    assert record["usage_reported"] is True
     assert record["latency_ms"] > 0
     assert record["first_token_ms"] is None
     assert record["retries"] == 0
@@ -111,3 +112,149 @@ async def test_usage_requires_auth() -> None:
         response = await client.get("/admin/usage")
 
     assert response.status_code == 401
+
+
+async def test_unreported_usage_is_flagged() -> None:
+    payload = {
+        "id": "resp_test",
+        "object": "response",
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok"}],
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    async with gateway_client(handler) as (client, _):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=auth_headers(),
+            json={"model": "pro", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        body = response.json()
+        assert body["usage"]["total_tokens"] == 0
+        assert body["gateway"]["usage_reported"] is False
+
+        usage = await client.get("/admin/usage", headers=auth_headers())
+        record = usage.json()["data"][0]
+
+    assert record["usage_reported"] is False
+    assert record["total_tokens"] == 0
+
+
+async def test_unknown_model_is_recorded() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover
+        raise AssertionError("未知模型不应调用上游")
+
+    async with gateway_client(handler) as (client, _):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=auth_headers(),
+            json={"model": "nope", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert response.status_code == 404
+        request_id = response.headers["x-request-id"]
+
+        usage = await client.get("/admin/usage", headers=auth_headers())
+        rows = {row["request_id"]: row for row in usage.json()["data"]}
+
+    record = rows[request_id]
+    assert record["status"] == "error"
+    assert record["status_code"] == 404
+    assert record["error_code"] == "model_not_found"
+    assert record["model"] == "nope"
+    assert record["provider"] == ""
+
+
+async def test_unknown_stream_model_is_recorded() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover
+        raise AssertionError("未知模型不应调用上游")
+
+    async with gateway_client(handler) as (client, _):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=auth_headers(),
+            json={
+                "model": "nope",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert response.status_code == 404
+        request_id = response.headers["x-request-id"]
+
+        usage = await client.get("/admin/usage", headers=auth_headers())
+        rows = {row["request_id"]: row for row in usage.json()["data"]}
+
+    record = rows[request_id]
+    assert record["stream"] is True
+    assert record["status"] == "error"
+    assert record["error_code"] == "model_not_found"
+
+
+async def test_retry_exhausted_records_retries() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": {"message": "boom"}})
+
+    async with gateway_client(handler) as (client, _):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=auth_headers(),
+            json={"model": "pro", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert response.status_code == 502
+
+        usage = await client.get("/admin/usage", headers=auth_headers())
+        record = usage.json()["data"][0]
+
+    assert record["status"] == "error"
+    assert record["retries"] == 2
+
+
+async def test_repair_exhausted_records_repairs_and_usage() -> None:
+    schema_format = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "review",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "score": {"type": "integer"},
+                },
+                "required": ["title", "score"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, json=responses_payload('{"title": "缺分数"}'))
+
+    async with gateway_client(handler) as (client, _):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=auth_headers(),
+            json={
+                "model": "pro",
+                "messages": [{"role": "user", "content": "评价"}],
+                "response_format": schema_format,
+            },
+        )
+        assert response.status_code == 422
+
+        usage = await client.get("/admin/usage", headers=auth_headers())
+        record = usage.json()["data"][0]
+
+    assert len(calls) == 2
+    assert record["status"] == "error"
+    assert record["repairs"] == 1
+    assert record["total_tokens"] == 36  # 首次 + 修复各 18，失败也要完整记账

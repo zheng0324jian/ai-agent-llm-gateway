@@ -28,6 +28,7 @@ class UsageEvent:
     total_tokens: int = 0
     reasoning_tokens: int = 0
     cached_tokens: int = 0
+    usage_reported: bool = False
     latency_ms: float = 0.0
     first_token_ms: float | None = None
     retries: int = 0
@@ -41,6 +42,7 @@ class UsageEvent:
     def to_row(self) -> dict[str, Any]:
         row = asdict(self)
         row["stream"] = int(self.stream)
+        row["usage_reported"] = int(self.usage_reported)
         return row
 
 
@@ -55,13 +57,14 @@ class UsageStore:
             INSERT OR REPLACE INTO usage_events (
                 request_id, requested_model, model, provider, protocol, upstream_model,
                 stream, status, status_code, input_tokens, output_tokens, total_tokens,
-                reasoning_tokens, cached_tokens, latency_ms, first_token_ms, retries,
-                repairs, error_type, error_code, prompt_id, prompt_version, created_at
+                reasoning_tokens, cached_tokens, usage_reported, latency_ms, first_token_ms,
+                retries, repairs, error_type, error_code, prompt_id, prompt_version, created_at
             ) VALUES (
                 :request_id, :model, :model, :provider, :protocol, :upstream_model,
                 :stream, :status, :status_code, :input_tokens, :output_tokens, :total_tokens,
-                :reasoning_tokens, :cached_tokens, :latency_ms, :first_token_ms, :retries,
-                :repairs, :error_type, :error_code, :prompt_id, :prompt_version, :created_at
+                :reasoning_tokens, :cached_tokens, :usage_reported, :latency_ms, :first_token_ms,
+                :retries, :repairs, :error_type, :error_code, :prompt_id, :prompt_version,
+                :created_at
             )
             """,
             row,
@@ -74,4 +77,5 @@ class UsageStore:
         )
         for row in rows:
             row["stream"] = bool(row["stream"])
+            row["usage_reported"] = bool(row["usage_reported"])
         return rows

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -168,6 +169,7 @@ async def test_anthropic_stream_and_usage_merge() -> None:
 
 
 async def test_stream_error_event_then_done() -> None:
+    calls: list[int] = []
     body = sse_bytes(
         [
             (
@@ -182,6 +184,7 @@ async def test_stream_error_event_then_done() -> None:
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
         return httpx.Response(200, content=body)
 
     async with gateway_client(handler) as (client, _):
@@ -199,6 +202,175 @@ async def test_stream_error_event_then_done() -> None:
     assert lines[-1] == "[DONE]"
     error_payload = json.loads(lines[-2])
     assert error_payload["error"]["code"] == "upstream_error"
+    # 正文后出现错误事件时不重新生成，只输出一次错误事件
+    assert len(calls) == 1
+    deltas = [
+        json.loads(line)["choices"][0]["delta"]
+        for line in lines[:-2]
+        if "delta" in json.loads(line)["choices"][0]
+    ]
+    assert deltas == [{"content": "部分内容"}]
+
+
+async def test_stream_transport_error_after_body_is_not_retried() -> None:
+    calls: list[int] = []
+
+    class FailingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[no-untyped-def]
+            yield sse_bytes(
+                [
+                    (
+                        "response.output_text.delta",
+                        {"type": "response.output_text.delta", "delta": "部分内容"},
+                    )
+                ]
+            )
+            raise httpx.ReadError("connection lost")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, stream=FailingStream())
+
+    async with gateway_client(handler) as (client, _):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=auth_headers(),
+            json={
+                "model": "pro",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        lines = sse_data_lines(response.text)
+        assert lines[-1] == "[DONE]"
+        assert json.loads(lines[-2])["error"]["code"] == "upstream_error"
+
+        usage = await client.get("/admin/usage", headers=auth_headers())
+        record = usage.json()["data"][0]
+        assert record["status"] == "error"
+        assert record["retries"] == 0
+
+    # 已经输出正文后发生网络异常，不重新生成
+    assert len(calls) == 1
+
+
+async def test_stream_delivers_delta_before_terminal() -> None:
+    release = asyncio.Event()
+
+    class GatedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[no-untyped-def]
+            yield sse_bytes(
+                [
+                    (
+                        "response.output_text.delta",
+                        {"type": "response.output_text.delta", "delta": "已到达"},
+                    )
+                ]
+            )
+            await release.wait()
+            yield sse_bytes(
+                [
+                    (
+                        "response.completed",
+                        {
+                            "type": "response.completed",
+                            "response": {"status": "completed"},
+                        },
+                    )
+                ]
+            )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=GatedStream())
+
+    async with gateway_client(handler) as (_, app):
+        request = UnifiedRequest(
+            model="pro",
+            messages=[Message(role="user", content="hi")],
+            stream=True,
+        )
+        generator = app.state.container.gateway.stream(request, "req-gate")
+        first = await asyncio.wait_for(generator.__anext__(), timeout=1)
+        assert "已到达" in first
+        assert not release.is_set()  # 上游尚未发送终态，内容已到达客户端
+        release.set()
+        rest = [item async for item in generator]
+        assert any("finish_reason" in item for item in rest)
+
+
+async def test_stream_without_terminal_event_is_error() -> None:
+    body = sse_bytes(
+        [
+            (
+                "response.output_text.delta",
+                {"type": "response.output_text.delta", "delta": "部分内容"},
+            ),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    async with gateway_client(handler) as (client, _):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=auth_headers(),
+            json={
+                "model": "pro",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        lines = sse_data_lines(response.text)
+        assert lines[-1] == "[DONE]"
+        error_payload = json.loads(lines[-2])
+        assert error_payload["error"]["code"] == "stream_aborted"
+
+        usage = await client.get("/admin/usage", headers=auth_headers())
+        record = usage.json()["data"][0]
+        assert record["status"] == "error"
+        assert record["status_code"] == 502
+        assert record["error_code"] == "stream_aborted"
+
+
+class ChunkedStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = chunks
+
+    async def __aiter__(self):  # type: ignore[no-untyped-def]
+        for chunk in self.chunks:
+            yield chunk
+
+
+async def test_stream_utf8_split_across_chunks() -> None:
+    full = responses_stream_body()
+    split_at = full.index("你".encode("utf-8")) + 1  # 切在“你”的三字节中间
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, stream=ChunkedStream([full[:split_at], full[split_at:]])
+        )
+
+    async with gateway_client(handler) as (client, _):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=auth_headers(),
+            json={
+                "model": "pro",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+
+    lines = sse_data_lines(response.text)
+    payloads = [json.loads(line) for line in lines[:-1]]
+    text = "".join(
+        item["choices"][0]["delta"].get("content", "")
+        for item in payloads
+        if item["choices"][0]["delta"]
+    )
+    assert text == "你好，世界"
+    assert "\ufffd" not in text
 
 
 async def test_stream_client_disconnect_records_cancelled() -> None:

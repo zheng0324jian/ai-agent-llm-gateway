@@ -84,7 +84,9 @@ class OpenAIResponsesAdapter(ProviderAdapter):
         if refused:
             raise content_filtered()
         content = "".join(parts) or data.get("output_text", "")
-        status = data.get("status") or "completed"
+        status = data.get("status")
+        if not status:
+            raise UpstreamError("上游响应缺少 status 终态", retryable=False)
         finish_reason = _FINISH_REASONS.get(status, status)
         if status == "incomplete":
             reason = (data.get("incomplete_details") or {}).get("reason")
@@ -108,14 +110,14 @@ class OpenAIResponsesAdapter(ProviderAdapter):
             response = data.get("response") or {}
             return UnifiedChunk(
                 finish_reason="stop",
-                usage=self.extract_usage(response),
+                usage=self.extract_usage(response) if response.get("usage") else None,
                 done=True,
             )
         if name == "response.incomplete":
             response = data.get("response") or {}
             return UnifiedChunk(
                 finish_reason="length",
-                usage=self.extract_usage(response),
+                usage=self.extract_usage(response) if response.get("usage") else None,
                 done=True,
             )
         if name in ("response.failed", "error"):
@@ -147,6 +149,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
             total_tokens=usage.get("total_tokens") or input_tokens + output_tokens,
             reasoning_tokens=details_out.get("reasoning_tokens", 0) or 0,
             cached_tokens=details_in.get("cached_tokens", 0) or 0,
+            reported=True,
         ).normalized()
 
     def map_error(self, status: int, body: dict[str, Any]) -> GatewayError:

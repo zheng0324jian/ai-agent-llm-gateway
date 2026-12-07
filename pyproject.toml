@@ -18,6 +18,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "Jinja2>=3.1",
     "jsonschema>=4.23",
+    "referencing>=0.31",
     "aiosqlite>=0.20",
 ]
 

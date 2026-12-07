@@ -289,9 +289,11 @@ curl -s http://localhost:8000/v1/chat/completions \
   }'
 ```
 
-校验通过时 `parsed` 字段直接给出解析后的对象；`choices[0].message.content` 保留原始 JSON 文本。
+校验通过时 `parsed` 字段给出解析后的对象，`choices[0].message.content` 返回**规范化后的 JSON 文本**
+（不再是上游可能夹杂噪声的原文）；正文必须是完整可解析的 JSON，长度截断时不会被当作成功。
 Anthropic 上游默认走「Schema 提示 + 本地校验 + 修复重试」，修复次数记录在 `gateway.repairs`；
-连续失败返回 422 `invalid_model_output`。
+连续失败返回 422 `invalid_model_output`。请求中的 Schema 本身非法或 `$ref` 无法解析时返回
+422 `invalid_json_schema`。
 
 ### 7.4 Prompt 模板与版本
 
@@ -339,27 +341,34 @@ curl -s 'http://localhost:8000/admin/usage?limit=10' \
 
 每条记录包含 `request_id`、`model` / `requested_model`、`provider`、`protocol`、
 `upstream_model`、`stream`、`status`、`status_code`、`input_tokens`、`output_tokens`、
-`total_tokens`、`reasoning_tokens`、`cached_tokens`、`latency_ms`、`first_token_ms`、
-`retries`、`repairs`、`error_type`、`error_code`、`prompt_id`、`prompt_version`、`created_at`。
+`total_tokens`、`reasoning_tokens`、`cached_tokens`、`usage_reported`、`latency_ms`、
+`first_token_ms`、`retries`、`repairs`、`error_type`、`error_code`、`prompt_id`、
+`prompt_version`、`created_at`。
+
+`usage_reported=false` 表示上游没有返回用量，此时各 token 字段的 `0` 只表示**未知**而非真实用量；
+响应体的 `gateway.usage_reported` 提供同样的区分。失败请求（重试耗尽、修复失败、未知模型、
+本地限流）同样写账本，并保留实际发生的 `retries` / `repairs` 与已知用量。
 
 ### 7.6 重试与限流
 
 - 重试：仅对 `retry_statuses` 中的状态码、网络错误与超时生效；`max_attempts=3` 表示
   **总共最多尝试 3 次**（首次 + 2 次重试），退避为 `base * 2^(n-1)` 加 10% 抖动，
-  受 `max_delay_seconds` 上限约束。上游 400/401/403/404 不重试。
-- 限流：每个模型一个独立令牌桶。超限返回 429，响应头带 `Retry-After`：
+  抖动后仍受 `max_delay_seconds` 上限约束。上游 400/401/403/404 不重试。
+- 限流：每个模型一个独立令牌桶。普通与流式请求都会在建立响应前完成配额检查，
+  超限统一返回 429，响应头带 `Retry-After`：
   ```json
   {
     "error": {
       "message": "模型 pro 请求过于频繁，请 1 秒后重试",
       "type": "rate_limit_error",
-      "code": "rate_limit_exceeded",
+      "code": "gateway_rate_limited",
       "param": null
     },
     "request_id": "..."
   }
   ```
-  `pro` 被限流时 `flash` 不受影响。
+  `pro` 被限流时 `flash` 不受影响；上游自身返回 429 时错误码为 `upstream_rate_limited`，
+  调用方可据此区分限流来源。
 
 ## 八、统一错误码
 
@@ -380,13 +389,15 @@ curl -s 'http://localhost:8000/admin/usage?limit=10' \
 | 422 | `invalid_request_error` | `invalid_request` | 参数校验失败（缺 `messages` 等） | 否 |
 | 422 | `invalid_request_error` | `prompt_template_invalid` | 模板语法错误 | 否 |
 | 422 | `invalid_request_error` | `prompt_render_error` | 模板缺变量或渲染失败 | 否 |
+| 422 | `invalid_request_error` | `invalid_json_schema` | 请求中的 JSON Schema 非法或 `$ref` 无法解析 | 否 |
 | 422 | `upstream_error` | `upstream_invalid_request` | 上游 400，请求本身有误 | 否 |
 | 422 | `invalid_model_output` | `invalid_model_output` | 结构化输出修复后仍不合法 | 否 |
 | 422 | `content_filtered` | `content_filtered` | 上游内容安全拦截 | 否 |
-| 429 | `rate_limit_error` | `rate_limit_exceeded` | 超出该模型配额 | 是（带 `Retry-After`） |
+| 429 | `rate_limit_error` | `gateway_rate_limited` | 超出网关本地模型配额 | 否（带 `Retry-After`） |
+| 429 | `rate_limit_error` | `upstream_rate_limited` | 上游返回 429 | 是 |
 | 502 | `upstream_error` | `upstream_error` | 上游 5xx / 网络异常 | 是 |
 | 502 | `upstream_error` | `upstream_auth_error` | 上游 401/403 | 否 |
-| 502 | `stream_aborted` | `stream_aborted` | 流中断 / 客户端断开 | 否 |
+| 502 | `stream_aborted` | `stream_aborted` | 流中断 / 客户端断开 / 未收到成功终态 | 首包前可重试 |
 | 504 | `upstream_error` | `upstream_timeout` | 上游超时 | 是 |
 
 错误响应不会包含上游 Key、堆栈或内部文件路径。
@@ -429,8 +440,8 @@ curl -s 'http://localhost:8000/admin/usage?limit=10' \
 - 限流与令牌桶为单进程内存实现，重启即重置，多副本之间不共享。
 - 调用记录与 Prompt 存于本地 SQLite，未做多实例共享与迁移工具。
 - 未实现熔断器、跨模型 fallback、成本估算与断线续传（P1 加分项）。
-- 结构化 `json_object` 模式只保证输出为 JSON，不保证符合具体 Schema。
-- 流式已发出首包后不做重试或切换模型，只能向客户端推送错误事件。
+- 结构化 `json_object` 模式要求整段正文是可解析的 JSON，但不保证符合具体 Schema。
+- 流式已发出首包后不做重试或切换模型，只能向客户端推送错误事件；未收到协议成功终态时按失败记账。
 - 上游模型 ID 需与 `gateway.yaml` 中 `upstream_model` 一致，网关不做自动发现。
 
 ## 十一、分支约定

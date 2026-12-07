@@ -67,7 +67,6 @@ def create_app(
             model_router,
             usage_store,
             prompt_store,
-            limiter,
         )
         app.state.container = Container(
             config=cfg,

@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     total_tokens INTEGER NOT NULL DEFAULT 0,
     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
+    usage_reported INTEGER NOT NULL DEFAULT 0,
     latency_ms REAL NOT NULL DEFAULT 0,
     first_token_ms REAL,
     retries INTEGER NOT NULL DEFAULT 0,
@@ -49,6 +50,17 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_prompts_active ON prompts(id, is_active);
 """
+
+
+async def _migrate(conn: aiosqlite.Connection) -> None:
+    """为已存在的旧库补充新增列（CREATE TABLE IF NOT EXISTS 不会修改已有表）。"""
+    cursor = await conn.execute("PRAGMA table_info(usage_events)")
+    columns = {row["name"] for row in await cursor.fetchall()}
+    await cursor.close()
+    if "usage_reported" not in columns:
+        await conn.execute(
+            "ALTER TABLE usage_events ADD COLUMN usage_reported INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 class Database:
@@ -69,6 +81,7 @@ class Database:
             conn = await aiosqlite.connect(self.url)
             conn.row_factory = aiosqlite.Row
             await conn.executescript(_SCHEMA)
+            await _migrate(conn)
             await conn.commit()
             self._conn = conn
             return conn

@@ -7,12 +7,18 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
+from referencing.exceptions import Unresolvable
 
+from app.core.errors import InvalidRequestError
 from app.schemas import JsonSchemaSpec, Message
 
 
 def extract_json(text: str) -> Any:
-    """从模型输出中提取 JSON，容忍 Markdown 代码块与前后噪声。"""
+    """从模型输出中提取 JSON。
+
+    只接受整段正文可解析的 JSON（额外容忍 Markdown 代码块），
+    不再从夹杂噪声或截断的正文中扫描局部对象，避免把局部片段当作完整结果。
+    """
     candidate = text.strip()
     if candidate.startswith("```"):
         lines = candidate.splitlines()
@@ -23,29 +29,31 @@ def extract_json(text: str) -> Any:
         candidate = "\n".join(lines).strip()
     try:
         return json.loads(candidate)
-    except json.JSONDecodeError:
-        pass
-    decoder = json.JSONDecoder()
-    for index, char in enumerate(candidate):
-        if char in "{[":
-            try:
-                parsed, _ = decoder.raw_decode(candidate[index:])
-                return parsed
-            except json.JSONDecodeError:
-                continue
-    raise ValueError("响应中没有可解析的 JSON")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"响应正文不是完整可解析的 JSON: {exc.msg}") from exc
+
+
+def _schema_error(message: str) -> InvalidRequestError:
+    """Schema 本身非法属于调用方请求错误，而不是模型输出错误。"""
+    err = InvalidRequestError(message, param="response_format.json_schema.schema")
+    err.code = "invalid_json_schema"
+    return err
 
 
 def validate_instance(instance: Any, schema: JsonSchemaSpec) -> list[str]:
     try:
         Draft202012Validator.check_schema(schema.schema_)
+        validator = Draft202012Validator(schema.schema_)
+        ordered = sorted(
+            validator.iter_errors(instance), key=lambda item: [str(part) for part in item.path]
+        )
     except SchemaError as exc:
-        return [f"请求中的 JSON Schema 非法: {exc.message}"]
-    validator = Draft202012Validator(schema.schema_)
+        raise _schema_error(f"请求中的 JSON Schema 非法: {exc.message}") from exc
+    except Unresolvable as exc:
+        # check_schema 不解析 $ref；引用缺失会在校验阶段抛出，必须封装为 4xx
+        raise _schema_error(f"请求中的 JSON Schema 引用无法解析: {exc}") from exc
+
     errors: list[str] = []
-    ordered = sorted(
-        validator.iter_errors(instance), key=lambda item: [str(part) for part in item.path]
-    )
     for error in ordered:
         location = "/".join(str(part) for part in error.path) or "<root>"
         errors.append(f"{location}: {error.message}")

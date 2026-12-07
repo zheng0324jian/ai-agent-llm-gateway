@@ -76,7 +76,8 @@ class AnthropicMessagesAdapter(ProviderAdapter):
         name = event or data.get("type") or ""
         if name == "message_start":
             message = data.get("message") or {}
-            return UnifiedChunk(usage=self.extract_usage(message))
+            usage = self.extract_usage(message) if message.get("usage") else None
+            return UnifiedChunk(usage=usage)
         if name == "content_block_delta":
             delta = data.get("delta") or {}
             if delta.get("type") in ("text_delta", None):
@@ -85,9 +86,10 @@ class AnthropicMessagesAdapter(ProviderAdapter):
         if name == "message_delta":
             delta = data.get("delta") or {}
             stop_reason = delta.get("stop_reason")
+            usage = self.extract_usage(data) if data.get("usage") else None
             return UnifiedChunk(
                 finish_reason=_STOP_REASONS.get(stop_reason or "", stop_reason),
-                usage=self.extract_usage(data),
+                usage=usage,
             )
         if name == "message_stop":
             return UnifiedChunk(done=True)
@@ -111,6 +113,7 @@ class AnthropicMessagesAdapter(ProviderAdapter):
             output_tokens=output_tokens,
             total_tokens=input_tokens + output_tokens,
             cached_tokens=cached_tokens,
+            reported=True,
         ).normalized()
 
     def map_error(self, status: int, body: dict[str, Any]) -> GatewayError:

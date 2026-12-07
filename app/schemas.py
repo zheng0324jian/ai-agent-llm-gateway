@@ -66,6 +66,8 @@ class Usage(BaseModel):
     total_tokens: int = 0
     reasoning_tokens: int = 0
     cached_tokens: int = 0
+    # 上游是否真的返回了用量；False 时上面各字段的 0 表示“未知”，不是真实用量
+    reported: bool = Field(default=False, exclude=True)
 
     def normalized(self) -> "Usage":
         if self.total_tokens <= 0:
@@ -124,6 +126,7 @@ def completion_payload(response: UnifiedResponse) -> dict[str, Any]:
         "parsed": response.parsed,
         "gateway": {
             "stream": response.stream,
+            "usage_reported": response.usage.reported,
             "latency_ms": round(response.latency_ms, 3),
             "first_token_ms": (
                 round(response.first_token_ms, 3) if response.first_token_ms is not None else None

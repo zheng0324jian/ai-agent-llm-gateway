@@ -11,8 +11,8 @@ from app.core.errors import (
     ContentFilteredError,
     GatewayError,
     InvalidRequestError,
-    RateLimitError,
     UpstreamError,
+    UpstreamRateLimitError,
     UpstreamTimeoutError,
 )
 from app.schemas import AdapterResult, Message, UnifiedChunk, UnifiedRequest, Usage
@@ -93,7 +93,7 @@ def map_http_error(status: int, body: dict[str, Any]) -> GatewayError:
         err.code = "upstream_not_found"
         return err
     if status == 429:
-        return RateLimitError(f"上游限流: {message}", retryable=True)
+        return UpstreamRateLimitError(f"上游限流: {message}")
     if status == 408:
         return UpstreamTimeoutError(f"上游超时: {message}")
     if status >= 500:

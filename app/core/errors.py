@@ -67,9 +67,18 @@ class PromptNotFoundError(GatewayError):
 
 
 class RateLimitError(GatewayError):
+    """网关本地按模型配额限制。"""
+
     status_code = 429
     error_type = "rate_limit_error"
-    code = "rate_limit_exceeded"
+    code = "gateway_rate_limited"
+
+
+class UpstreamRateLimitError(RateLimitError):
+    """上游服务返回 429，可重试，且与本地限流使用不同错误码。"""
+
+    code = "upstream_rate_limited"
+    retryable = True
 
 
 class UpstreamError(GatewayError):
